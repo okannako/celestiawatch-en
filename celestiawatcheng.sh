@@ -19,7 +19,7 @@
 #   celestiawatch watch                 The check the service runs every minute
 # =====================================================================
 set -u
-VERSION="1.0.0"
+VERSION="1.1.0"
 CONFIG_FILE="${CELESTIAWATCH_CONFIG:-/etc/celestiawatch/config.env}"
 STATE_DIR="${STATE_DIRECTORY:-/var/lib/celestiawatch}"
 
@@ -40,6 +40,7 @@ STALL_MINUTES=3                 # Alert if block height doesn't move for this ma
 REMIND_MINUTES=60               # Remind about ongoing problems at this interval
 DAILY_REPORT_HOUR=""            # e.g. 9 -> a status summary every day after 09:00
 MAX_BLOCKS_PER_RUN=50
+MODE=""                         # Empty = automatic (validator or bridge)
 DRY_RUN=0                       # If 1, prints messages instead of sending them
 
 if [ -r "$CONFIG_FILE" ]; then
@@ -101,10 +102,34 @@ exposed_ports() {
 
 port_listening() { need ss && ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
 
+detect_mode() {
+  [ -n "$MODE" ] && return
+  if service_exists "$APP_SERVICE"; then MODE=validator
+  elif service_exists "$BRIDGE_SERVICE"; then MODE=bridge
+  else MODE=validator; fi
+}
+
+# Bridge: latest blocks are read from the "new head" lines in the service logs (read-only)
+collect_bridge() {
+  BHEAD=""; JOURNAL_OK=0; BNET="celestia"; BUPTIME=999999
+  systemctl cat "$BRIDGE_SERVICE" 2>/dev/null | grep -q -- '--p2p.network mocha' && BNET=mocha
+  journalctl -u "$BRIDGE_SERVICE" -n 1 -o cat --no-pager 2>/dev/null | grep -q . && JOURNAL_OK=1
+  BHEAD=$(journalctl -u "$BRIDGE_SERVICE" --since "-${STALL_MINUTES} min" -o cat --no-pager 2>/dev/null |
+    grep 'new head' | tail -1 | grep -oE '"height": ?[0-9]+' | grep -oE '[0-9]+$')
+  local ts; ts=$(systemctl show "$BRIDGE_SERVICE" -p ActiveEnterTimestamp --value 2>/dev/null)
+  [ -n "$ts" ] && BUPTIME=$(( $(now) - $(date -d "$ts" +%s 2>/dev/null || echo 0) ))
+}
+
 disk_usage() { df -P "$1" 2>/dev/null | awk 'NR==2{gsub("%","",$5); print $5}'; }
 
 # ---------- Shared data collection ----------
 collect() {
+  detect_mode
+  if [ "$MODE" = "bridge" ]; then
+    RPC_OK=0; HEIGHT=""; CATCHING=""; NETWORK=""; VAL_ADDR=""; VP=""; PEERS=""; APPV=""
+    collect_bridge
+    return
+  fi
   STATUS_JSON=$(rpc status)
   RPC_OK=0; HEIGHT=""; CATCHING=""; NETWORK=""; VAL_ADDR=""; VP=""; PEERS=""; APPV=""
   if [ -n "$STATUS_JSON" ] && echo "$STATUS_JSON" | jq -e .result >/dev/null 2>&1; then
@@ -140,7 +165,14 @@ count_missed() {
 
 summary_text() {
   local s="📊 Status"$'\n'
-  if [ "$RPC_OK" = 1 ]; then
+  if [ "$MODE" = "bridge" ]; then
+    if [ -n "$BHEAD" ]; then s+="Bridge ($BNET): latest block $BHEAD"
+    elif [ "$JOURNAL_OK" = 1 ]; then s+="Bridge ($BNET): NO new block in the last $STALL_MINUTES minutes"
+    else s+="Bridge ($BNET): logs could not be read"; fi
+    s+=$'\n'
+    if port_listening 2121; then s+="P2P 2121: listening"; else s+="P2P 2121: NOT listening"; fi
+    s+=$'\n'
+  elif [ "$RPC_OK" = 1 ]; then
     local sync="yes"; [ "$CATCHING" = "true" ] && sync="NO (catching up)"
     local set="in active set"; [ "${VP:-0}" = "0" ] && set="NOT in active set"
     s+="Network: $NETWORK | Block: $HEIGHT | Synced: $sync"$'\n'
@@ -180,7 +212,14 @@ cmd_watch() {
 
   collect
 
-  if [ "$RPC_OK" != 1 ]; then
+  if [ "$MODE" = "bridge" ]; then
+    if [ "$JOURNAL_OK" = 1 ] && [ -z "$BHEAD" ] && service_active "$BRIDGE_SERVICE" && [ "$BUPTIME" -gt $((STALL_MINUTES * 60 + 60)) ]; then
+      issue bstall "Bridge has not received a new block for $STALL_MINUTES minutes."
+    fi
+    if service_active "$BRIDGE_SERVICE" && ! port_listening 2121; then
+      issue bp2p "Bridge is running but not listening on P2P port 2121."
+    fi
+  elif [ "$RPC_OK" != 1 ]; then
     issue rpc "Node RPC not responding. Is celestia-appd running?"
     # Without RPC chain checks are impossible; don't report earlier problems as "resolved".
     for k in sync stall peers inactive missed; do
@@ -286,6 +325,14 @@ cmd_doctor() {
   echo; echo "celestiawatch doctor v$VERSION  (read-only, changes nothing)"; echo
   collect
 
+  if [ "$MODE" = "bridge" ]; then
+    echo "Bridge"
+    if [ -n "$BHEAD" ]; then ok "New blocks are coming in (latest block $BHEAD, network: $BNET)"
+    elif [ "$JOURNAL_OK" = 1 ]; then bad "No new block in the last $STALL_MINUTES minutes"
+    else warn "Bridge logs could not be read (run with sudo)"; fi
+    port_listening 2121 && ok "Listening on P2P port 2121" || bad "Not listening on P2P port 2121"
+    if systemctl cat "$BRIDGE_SERVICE" 2>/dev/null | grep -q -- '--archival'; then info "Archival mode: on"; else info "Archival mode: off (pruned)"; fi
+  else
   echo "Node"
   if [ "$RPC_OK" = 1 ]; then
     ok "RPC responding ($RPC)"
@@ -296,6 +343,7 @@ cmd_doctor() {
   else
     bad "RPC not responding ($RPC)"
   fi
+  fi
 
   echo; echo "Services"
   for svc in "$APP_SERVICE" "$FIBRE_SERVICE" "$BRIDGE_SERVICE"; do
@@ -304,8 +352,23 @@ cmd_doctor() {
     service_active "$svc" && ok "$svc running" || bad "$svc not running"
   done
 
+  local appd_bin=""
+  if [ "$MODE" = "bridge" ]; then
+    echo; echo "Versions"
+    local ncur nlatest nfilter='^v[0-9]+\.[0-9]+\.[0-9]+$'
+    [ "$BNET" = "mocha" ] && nfilter='^v[0-9]+\.[0-9]+\.[0-9]+-mocha$'
+    ncur=$(celestia version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+)?' | head -1)
+    info "celestia-node: ${ncur:-?}"
+    nlatest=$(curl -s --max-time 10 -H "User-Agent: celestiawatch" "https://api.github.com/repos/celestiaorg/celestia-node/releases?per_page=60" |
+      jq -r --arg f "$nfilter" '[.[] | select(.draft==false) | .tag_name | select(test($f))] | sort_by(ltrimstr("v") | split("-")[0] | split(".") | map(tonumber)) | last // empty' 2>/dev/null)
+    if [ -n "$nlatest" ]; then
+      if [ "$ncur" = "$nlatest" ]; then ok "Running the latest release ($nlatest)"; else warn "Latest release: $nlatest (you have: ${ncur:-?})"; fi
+    else
+      info "Could not fetch latest release info"
+    fi
+  else
   echo; echo "Versions"
-  local appd_bin; appd_bin=$(command -v celestia-appd || ls /root/go/bin/celestia-appd 2>/dev/null || true)
+  appd_bin=$(command -v celestia-appd || ls /root/go/bin/celestia-appd 2>/dev/null || true)
   local cur=""
   if [ -n "$appd_bin" ]; then cur=$("$appd_bin" version 2>/dev/null | head -1); info "celestia-appd: ${cur:-?}"; else info "celestia-appd not found"; fi
   need fibre && info "fibre: $(fibre version 2>/dev/null | head -1)"
@@ -317,6 +380,8 @@ cmd_doctor() {
     if [ "v${cur#v}" = "$latest" ]; then ok "Running the latest release ($latest)"; else warn "Latest release: $latest (you have: ${cur:-?})"; fi
   else
     info "Could not fetch latest release info"
+  fi
+
   fi
 
   if ! service_exists "$FIBRE_SERVICE"; then
@@ -431,6 +496,7 @@ After=network-online.target
 Type=oneshot
 User=celestiawatch
 Group=celestiawatch
+SupplementaryGroups=systemd-journal
 ExecStart=/usr/local/bin/celestiawatch watch
 StateDirectory=celestiawatch
 TimeoutStartSec=50
